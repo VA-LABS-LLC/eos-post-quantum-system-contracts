@@ -1504,7 +1504,9 @@ public:
                              )
          );
       }
-      produce_blocks( 2 * 21 ); // This is minimum number of blocks required by ram_gift in system_tests
+      // 2 * 21 is the minimum number of blocks required by ram_gift in system_tests. A new schedule takes effect after
+      // two rounds of the one producer there is; on a chain with longer rounds than EOS that takes more blocks.
+      produce_blocks( std::max( 2 * 21, 3 * config::producer_repetitions ) );
 
       auto producer_schedule = control->active_producers();
       BOOST_REQUIRE_EQUAL( std::min(21u, num_producers), producer_schedule.producers.size() );

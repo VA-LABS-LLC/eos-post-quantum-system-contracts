@@ -333,6 +333,48 @@ namespace eosiosystem {
    };
    typedef eosio::multi_index< "finalizers"_n, finalizer_info > finalizers_table;
 
+   // finalizer_pq_key_info stores the post-quantum key bound to a finalizer's BLS key. Nodes refuse a finalizer policy in
+   // which a BLS key comes with another post-quantum key than it has in the active, the pending or a proposed policy,
+   // and a refused policy would make `onblock` fail. So a binding is for good: rows are never modified nor erased, not
+   // even when the BLS key is deleted with `delfinkey`, and they apply again if that BLS key is registered again.
+   struct [[eosio::table("finpqkeys"), eosio::contract("eosio.system")]] finalizer_pq_key_info {
+      uint64_t          id;                  // automatically generated ID for the row
+      name              finalizer_name;      // name of the finalizer that bound the key and pays for the row
+      checksum256       finalizer_key_hash;  // sha256 of the BLS key's binary format, as in the byfinkey index of finkeys
+      uint8_t           pq_key_type;         // eosio::pq_finalizer_key_type
+      std::vector<char> pq_key;              // the whole post-quantum public key
+
+      static checksum256 hash_of( uint8_t type, const std::vector<char>& key ) {
+         const auto data = eosio::pack( std::make_tuple( type, key ) );
+         return eosio::sha256( data.data(), data.size() );
+      }
+
+      uint64_t    primary_key() const { return id; }
+      checksum256 by_fin_key()  const { return finalizer_key_hash; }
+      checksum256 by_pq_key()   const { return hash_of( pq_key_type, pq_key ); }
+   };
+   typedef eosio::multi_index<
+      "finpqkeys"_n, finalizer_pq_key_info,
+      indexed_by<"byfinkey"_n, const_mem_fun<finalizer_pq_key_info, checksum256, &finalizer_pq_key_info::by_fin_key>>,
+      indexed_by<"bypqkey"_n, const_mem_fun<finalizer_pq_key_info, checksum256, &finalizer_pq_key_info::by_pq_key>>
+   > finalizer_pq_keys_table;
+
+   // A single entry, present once `switchpqfin` has run: finalizer policies name a post-quantum key for every finalizer.
+   struct [[eosio::table("finpqswitch"), eosio::contract("eosio.system")]] finalizer_pq_switch_info {
+      time_point_sec switched_at;
+
+      uint64_t primary_key()const { return 0; }
+   };
+   typedef eosio::multi_index< "finpqswitch"_n, finalizer_pq_switch_info > finalizer_pq_switch_table;
+
+   // A single entry, present once `switchpqblk` has run: only producers with post-quantum block signing keys are elected.
+   struct [[eosio::table("blkpqswitch"), eosio::contract("eosio.system")]] block_pq_switch_info {
+      time_point_sec switched_at;
+
+      uint64_t primary_key()const { return 0; }
+   };
+   typedef eosio::multi_index< "blkpqswitch"_n, block_pq_switch_info > block_pq_switch_table;
+
    // finalizer_auth_info stores a finalizer's key id and its finalizer authority
    struct finalizer_auth_info {
       finalizer_auth_info() = default;
@@ -855,6 +897,9 @@ namespace eosiosystem {
          last_prop_fins_table     _last_prop_finalizers;
          std::optional<std::vector<finalizer_auth_info>> _last_prop_finalizers_cached;
          fin_key_id_gen_table     _fin_key_id_generator;
+         finalizer_pq_keys_table  _finalizer_pq_keys;
+         finalizer_pq_switch_table _finalizer_pq_switch;
+         block_pq_switch_table    _block_pq_switch;
          global_state_singleton   _global;
          global_state2_singleton  _global2;
          global_state3_singleton  _global3;
@@ -1647,6 +1692,52 @@ namespace eosiosystem {
          void delfinkey( const name& finalizer_name, const std::string& finalizer_key );
 
          /**
+          * Action to bind a post-quantum key to a registered finalizer (BLS) key. After `switchpqfin`, the finalizer
+          * signs every vote with both keys.
+          * A binding is for good: a BLS key never gets another post-quantum key, and a post-quantum key never another
+          * BLS key. To change the post-quantum key, register a new BLS key, bind the new post-quantum key to it, and
+          * activate the new BLS key with `actfinkey`.
+          *
+          * @param finalizer_name - account that registered `finalizer_key`,
+          * @param finalizer_key - registered finalizer key in base64url format,
+          * @param proof_of_possession - signature by the post-quantum private key, which shows that the finalizer holds it.
+          *        The signature carries the whole public key, so the key itself is not a parameter. The signed digest is
+          *        the sha256 of, packed one after the other: the string "regfinpqkey", the name of the system account,
+          *        `finalizer_name`, and the binary format of the finalizer key as bytes.
+          *
+          * @pre The protocol feature PQ_FINALIZER_KEYS and that of the key's type are active
+          * @pre The key's type is fast enough to vote: SLH-DSA is refused
+          * @pre Authority of `finalizer_name`
+          */
+         [[eosio::action]]
+         void regfinpqkey( const name& finalizer_name, const std::string& finalizer_key, const eosio::signature& proof_of_possession );
+
+         /**
+          * Action to permanently require post-quantum finalizer keys: from here on finalizer policies name a
+          * post-quantum key for every finalizer, and, as `switchtosvnn` did for BLS keys, a producer whose active
+          * finalizer key has no post-quantum key bound to it is passed over when the top 21 are chosen.
+          *
+          * @pre Require the authority of the contract itself
+          * @pre `switchtosvnn` has been run, and PQ_FINALIZER_KEYS is active
+          * @pre As many top producers as the last producer schedule holds have a post-quantum key bound to their active finalizer key
+          */
+         [[eosio::action]]
+         void switchpqfin();
+
+         /**
+          * Action to permanently require post-quantum block signing keys: from here on a producer with any other key
+          * (K1, R1, WebAuthn) in its block signing authority is passed over when the top 21 are chosen, and
+          * `regproducer` and `regproducer2` refuse such a key.
+          * It comes before DISABLE_CLASSIC_KEYS_STAGE_2, which cannot be activated while a producer in the schedule
+          * has such a key; without it, one producer that does nothing could hold that up.
+          *
+          * @pre Require the authority of the contract itself
+          * @pre As many top producers as the last producer schedule holds have post-quantum block signing keys only
+          */
+         [[eosio::action]]
+         void switchpqblk();
+
+         /**
           * Set ram action sets the ram supply.
           * @param max_ram_size - the amount of ram supply to set.
           */
@@ -2053,7 +2144,11 @@ namespace eosiosystem {
 
          // defined in finalizer_key.cpp
          bool is_savanna_consensus();
-         void set_proposed_finalizers( std::vector<finalizer_auth_info> finalizers );
+         void set_proposed_finalizers( std::vector<finalizer_auth_info> finalizers, bool even_if_unchanged = false );
+         bool is_pq_finality() const;
+         bool requires_pq_block_keys() const;
+         bool has_elected_keys( const producer_info& producer );
+         bool has_pq_key( const std::vector<char>& finalizer_key_binary ) const;
          const std::vector<finalizer_auth_info>& get_last_proposed_finalizers();
          uint64_t get_next_finalizer_key_id();
          finalizers_table::const_iterator get_finalizer_itr( const name& finalizer_name ) const;

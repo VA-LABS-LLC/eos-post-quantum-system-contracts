@@ -1,4 +1,5 @@
 #include <eosio.system/eosio.system.hpp>
+#include <eosio.system/pq_keys.hpp>
 
 #include <eosio/eosio.hpp>
 
@@ -47,8 +48,10 @@ namespace eosiosystem {
    // If finalizers have changed since last round, establishes finalizer policy
    // from `proposed_finalizers` and calls eosio::set_finalizers host function
    // Note: this function may never fail, as it can be called by update_elected_producers,
-   // and in turn by onblock.
-   void system_contract::set_proposed_finalizers( std::vector<finalizer_auth_info> proposed_finalizers ) {
+   // and in turn by onblock. After switchpqfin the caller must make sure that every
+   // finalizer key in `proposed_finalizers` has a post-quantum key (see has_pq_key);
+   // since a binding is never changed, nodes have no reason to refuse the policy.
+   void system_contract::set_proposed_finalizers( std::vector<finalizer_auth_info> proposed_finalizers, bool even_if_unchanged ) {
       // Sort proposed_finalizers by finalizer key ID
       std::sort( proposed_finalizers.begin(), proposed_finalizers.end(), []( const finalizer_auth_info& lhs, const finalizer_auth_info& rhs ) {
          return lhs.key_id < rhs.key_id;
@@ -56,26 +59,43 @@ namespace eosiosystem {
 
       // Compare with last_proposed_finalizers to see if finalizers have changed.
       const auto& last_proposed_finalizers = get_last_proposed_finalizers();
-      if( proposed_finalizers == last_proposed_finalizers ) {
+      if( !even_if_unchanged && proposed_finalizers == last_proposed_finalizers ) {
          // Finalizer policy has not changed. Do not proceed.
          return;
       }
 
-      // Construct finalizer authorities
-      std::vector<eosio::finalizer_authority> finalizer_authorities;
-      finalizer_authorities.reserve(proposed_finalizers.size());
-      for( const auto& k: proposed_finalizers ) {
-         finalizer_authorities.emplace_back(k.fin_authority);
+      if( is_pq_finality() ) {
+         // Every finalizer comes with the post-quantum key bound to its finalizer key
+         const auto idx = _finalizer_pq_keys.get_index<"byfinkey"_n>();
+         eosio::finalizer_policy_v1 fin_policy { .threshold = ( proposed_finalizers.size() * 2 ) / 3 + 1 };
+         fin_policy.finalizers.reserve(proposed_finalizers.size());
+         for( const auto& k: proposed_finalizers ) {
+            const auto& pq = idx.get( eosio::sha256( k.fin_authority.public_key.data(), k.fin_authority.public_key.size() ),
+                                      "finalizer key has no post-quantum key" );
+            fin_policy.finalizers.emplace_back( eosio::finalizer_authority_v1{
+               .description   = k.fin_authority.description,
+               .weight        = k.fin_authority.weight,
+               .public_key    = k.fin_authority.public_key,
+               .pq_public_key = { .type = pq.pq_key_type, .data = pq.pq_key } } );
+         }
+         eosio::set_finalizers(fin_policy); // call host function
+      } else {
+         // Construct finalizer authorities
+         std::vector<eosio::finalizer_authority> finalizer_authorities;
+         finalizer_authorities.reserve(proposed_finalizers.size());
+         for( const auto& k: proposed_finalizers ) {
+            finalizer_authorities.emplace_back(k.fin_authority);
+         }
+
+         // Establish new finalizer policy
+         eosio::finalizer_policy fin_policy {
+            .threshold  = ( finalizer_authorities.size() * 2 ) / 3 + 1,
+            .finalizers = std::move(finalizer_authorities)
+         };
+
+         // Call host function
+         eosio::set_finalizers(std::move(fin_policy)); // call host function
       }
-
-      // Establish new finalizer policy
-      eosio::finalizer_policy fin_policy {
-         .threshold  = ( finalizer_authorities.size() * 2 ) / 3 + 1,
-         .finalizers = std::move(finalizer_authorities)
-      };
-
-      // Call host function
-      eosio::set_finalizers(std::move(fin_policy)); // call host function
 
       // Store last proposed policy in both cache and DB table
       auto itr = _last_prop_finalizers.begin();
@@ -253,6 +273,9 @@ namespace eosiosystem {
       // Check if the finalizer key is not already active
       check( !finalizer_key_itr->is_active(finalizer->active_key_id), "finalizer key was already active: " + finalizer_key );
 
+      check( !is_pq_finality() || has_pq_key( finalizer_key_itr->finalizer_key_binary ),
+             "finalizer key has no post-quantum key, which switchpqfin made a requirement: " + finalizer_key );
+
       const auto active_key_id = finalizer->active_key_id;
 
       // Mark the finalizer key as active by updating finalizer's information in finalizers table
@@ -322,7 +345,104 @@ namespace eosiosystem {
          });
       }
 
-      // Remove the key from finalizer_keys table
+      // Remove the key from finalizer_keys table. A post-quantum key bound to it stays in
+      // finalizer_pq_keys table, see finalizer_pq_key_info.
       idx.erase( fin_key_itr );
+   }
+
+   // Returns true if finalizer policies name post-quantum keys (switchpqfin has been run)
+   bool system_contract::is_pq_finality() const {
+      return _finalizer_pq_switch.begin() != _finalizer_pq_switch.end();
+   }
+
+   // Returns true if a post-quantum key is bound to the finalizer key
+   bool system_contract::has_pq_key( const std::vector<char>& finalizer_key_binary ) const {
+      const auto idx = _finalizer_pq_keys.get_index<"byfinkey"_n>();
+      return idx.find( eosio::sha256( finalizer_key_binary.data(), finalizer_key_binary.size() ) ) != idx.end();
+   }
+
+   /*
+    * Action to bind a post-quantum key to a registered finalizer key
+    *
+    * @pre `finalizer_key` must be a finalizer key registered by `finalizer_name`, in base64url format
+    * @pre `proof_of_possession` must be a signature by the post-quantum key
+    * @pre Authority of `finalizer_name`
+    */
+   void system_contract::regfinpqkey( const name& finalizer_name, const std::string& finalizer_key, const eosio::signature& proof_of_possession ) {
+      require_auth( finalizer_name );
+      check_pq_finalizer_keys_active();
+
+      const auto type = eosio::get_pq_key_type( proof_of_possession );
+      check( type.has_value(), "proof of possession is not a post-quantum signature" );
+      const auto finalizer_key_type = eosio::to_finalizer_key_type( *type );
+      check( finalizer_key_type.has_value(), to_string(*type) + " is too slow for finalizer votes" );
+      check_pq_key_type_active( *type );
+
+      // Check the finalizer key is registered and belongs to finalizer
+      const auto fin_key_g1   = to_binary(finalizer_key);
+      const auto fin_key_hash = get_finalizer_key_hash(fin_key_g1);
+      const auto fin_keys     = _finalizer_keys.get_index<"byfinkey"_n>();
+      const auto fin_key_itr  = fin_keys.find(fin_key_hash);
+      check( fin_key_itr != fin_keys.end(), "finalizer key was not registered: " + finalizer_key );
+      check( fin_key_itr->finalizer_name == finalizer_name, "finalizer key was not registered by the finalizer: " + finalizer_key );
+
+      // Neither key may be bound already
+      const auto by_fin_key = _finalizer_pq_keys.get_index<"byfinkey"_n>();
+      check( by_fin_key.find(fin_key_hash) == by_fin_key.end(),
+             "finalizer key already has a post-quantum key, which cannot be changed; register a new finalizer key: " + finalizer_key );
+      auto pq_key = eosio::get_carried_key( proof_of_possession );
+      const auto by_pq_key = _finalizer_pq_keys.get_index<"bypqkey"_n>();
+      check( by_pq_key.find( finalizer_pq_key_info::hash_of( static_cast<uint8_t>(*finalizer_key_type), pq_key ) ) == by_pq_key.end(),
+             "duplicate post-quantum finalizer key" );
+
+      // Proof of possession check. recover_key fails unless the signature verifies under the key it carries.
+      const auto message = eosio::pack( std::make_tuple( std::string("regfinpqkey"), get_self(), finalizer_name, fin_key_itr->finalizer_key_binary ) );
+      eosio::recover_key( eosio::sha256( message.data(), message.size() ), proof_of_possession );
+
+      _finalizer_pq_keys.emplace( finalizer_name, [&]( auto& k ) {
+         k.id                 = _finalizer_pq_keys.available_primary_key(); // rows are never erased
+         k.finalizer_name     = finalizer_name;
+         k.finalizer_key_hash = fin_key_hash;
+         k.pq_key_type        = static_cast<uint8_t>(*finalizer_key_type);
+         k.pq_key             = std::move(pq_key);
+      });
+   }
+
+   /*
+    * Action to require post-quantum finalizer keys for good
+    *
+    * @pre Require the authority of the contract itself
+    * @pre is_savanna_consensus returns true
+    * @pre As many top producers as the last producer schedule holds have a post-quantum key
+    * @post is_pq_finality returns true
+    */
+   void system_contract::switchpqfin() {
+      require_auth(get_self());
+      check_pq_finalizer_keys_active();
+
+      check(is_savanna_consensus(), "switchtosvnn must be run before switchpqfin");
+      check(!is_pq_finality(), "switchpqfin can be run only once");
+
+      std::vector< finalizer_auth_info > proposed_finalizers;
+      proposed_finalizers.reserve(_gstate.last_producer_schedule_size);
+
+      // As in switchtosvnn, and as update_elected_producers will choose from now on
+      const bool is_pq_blocks = requires_pq_block_keys();
+      auto idx = _producers.get_index<"prototalvote"_n>();
+      for( auto it = idx.cbegin(); it != idx.cend() && proposed_finalizers.size() < _gstate.last_producer_schedule_size && 0 < it->total_votes && it->active(); ++it ) {
+         const auto finalizer = _finalizers.find( it->owner.value );
+         if( finalizer != _finalizers.end() && !finalizer->active_key_binary.empty() && has_pq_key( finalizer->active_key_binary )
+             && ( !is_pq_blocks || has_only_pq_keys( it->get_producer_authority() ) ) ) {
+            proposed_finalizers.emplace_back(*finalizer);
+         }
+      }
+
+      check( proposed_finalizers.size() == _gstate.last_producer_schedule_size,
+            "not enough top producers have post-quantum finalizer keys, has " + std::to_string(proposed_finalizers.size()) + ", require " + std::to_string(_gstate.last_producer_schedule_size) );
+
+      _finalizer_pq_switch.emplace( get_self(), []( auto& s ) { s.switched_at = eosio::current_time_point(); } );
+
+      // The same finalizers may already be in effect without their post-quantum keys
+      set_proposed_finalizers( std::move(proposed_finalizers), true );
    }
 } /// namespace eosiosystem

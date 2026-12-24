@@ -1,3 +1,27 @@
+# System contracts with post-quantum keys (prototype)
+
+> [!WARNING]
+> **Prototype for testing and discussion. It has had no external audit. Do not use it on a main network or with real
+> assets.** Interfaces, key formats and feature digests can change. FN-DSA here follows a pre-standard version, and MAYO
+> is a candidate, not a standard. Not affiliated with or endorsed by the upstream projects.
+>
+> **测试版，没有经过外部审计。不能用于主网，也不能用于真实资产。**
+
+The [Vaulta system contracts](https://github.com/VaultaFoundation/system-contracts) with post-quantum keys for accounts,
+producers and finalizers. What changed and how to use it: [docs/pq_keys.md](docs/pq_keys.md). All changes are in one
+commit on top of the upstream code.
+
+Repositories of this prototype:
+[node (Spring and Alcor)](https://github.com/VA-LABS-LLC/eos-post-quantum-spring) ·
+[system contracts](https://github.com/VA-LABS-LLC/eos-post-quantum-system-contracts) ·
+[CDT headers](https://github.com/VA-LABS-LLC/eos-post-quantum-cdt) ·
+[abieos](https://github.com/VA-LABS-LLC/eos-post-quantum-abieos) ·
+[wallet](https://github.com/VA-LABS-LLC/eos-post-quantum-wallet)
+
+The upstream README follows.
+
+---
+
 # Vaulta system contracts
 
 Vaulta system contracts are a collection of contracts specifically designed for the Vaulta blockchain, which implements a lot of critical functionality that goes beyond what is provided by the base Antelope protocol, the protocol on which Vaulta blockchain is built on.

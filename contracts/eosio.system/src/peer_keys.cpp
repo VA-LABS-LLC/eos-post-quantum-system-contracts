@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <eosio.system/eosio.system.hpp>
 #include <eosio.system/peer_keys.hpp>
+#include <eosio.system/pq_keys.hpp>
 
 #include <eosio/eosio.hpp>
 
@@ -10,6 +11,7 @@ void peer_keys::regpeerkey(const name& proposer_finalizer_name, const public_key
    require_auth(proposer_finalizer_name);
    peer_keys_table peer_keys_table(get_self(), get_self().value);
    check(!std::holds_alternative<eosio::webauthn_public_key>(key), "webauthn keys not allowed in regpeerkey action");
+   check_peer_key(key);
 
    auto peers_itr = peer_keys_table.find(proposer_finalizer_name.value);
    if (peers_itr == peer_keys_table.end()) {

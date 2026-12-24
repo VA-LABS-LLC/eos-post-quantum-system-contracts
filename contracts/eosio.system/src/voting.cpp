@@ -8,6 +8,7 @@
 #include <eosio/singleton.hpp>
 
 #include <eosio.system/eosio.system.hpp>
+#include <eosio.system/pq_keys.hpp>
 #include <eosio.token/eosio.token.hpp>
 
 #include <type_traits>
@@ -25,6 +26,11 @@ namespace eosiosystem {
    using eosio::singleton;
 
    void system_contract::register_producer( const name& producer, const eosio::block_signing_authority& producer_authority, const std::string& url, uint16_t location ) {
+      // one key that nodes refuse in a producer schedule would make onblock fail once this producer is elected
+      check_block_signing_keys( producer_authority );
+      check( has_only_pq_keys( producer_authority ) || !requires_pq_block_keys(),
+             "only post-quantum keys can sign blocks, which switchpqblk made a requirement" );
+
       auto prod = _producers.find( producer.value );
       const auto ct = current_time_point();
 
@@ -114,9 +120,16 @@ namespace eosiosystem {
       top_producers.reserve(21);
       proposed_finalizers.reserve(21);
 
-      bool is_savanna = is_savanna_consensus();
+      bool is_savanna     = is_savanna_consensus();
+      bool is_pq_finality = is_savanna && this->is_pq_finality();
+      bool is_pq_blocks   = requires_pq_block_keys();
 
       for( auto it = idx.cbegin(); it != idx.cend() && top_producers.size() < 21 && 0 < it->total_votes && it->active(); ++it ) {
+         // After switchpqblk, every block signing key must be post-quantum. Try next one.
+         if( is_pq_blocks && !has_only_pq_keys( it->get_producer_authority() ) ) {
+            continue;
+         }
+
          if( is_savanna ) {
             auto finalizer = _finalizers.find( it->owner.value );
             if( finalizer == _finalizers.end() ) {
@@ -127,6 +140,11 @@ namespace eosiosystem {
 
             // This should never happen. Double check just in case
             if( finalizer->active_key_binary.empty() ) {
+               continue;
+            }
+
+            // After switchpqfin, the active finalizer key must have a post-quantum key. Try next one.
+            if( is_pq_finality && !has_pq_key( finalizer->active_key_binary ) ) {
                continue;
             }
 
@@ -166,6 +184,44 @@ namespace eosiosystem {
       if( is_savanna ) {
          set_proposed_finalizers( std::move(proposed_finalizers) );
       }
+   }
+
+   // Returns true if only producers with post-quantum block signing keys are elected: switchpqblk has been run, or nodes
+   // would refuse a schedule with any other key
+   bool system_contract::requires_pq_block_keys() const {
+      return _block_pq_switch.begin() != _block_pq_switch.end() || are_classic_keys_disabled();
+   }
+
+   // Returns true if update_elected_producers would not pass over the producer because of its finalizer key
+   bool system_contract::has_elected_keys( const producer_info& producer ) {
+      if( !is_savanna_consensus() ) return true;
+      const auto finalizer = _finalizers.find( producer.owner.value );
+      return finalizer != _finalizers.end() && !finalizer->active_key_binary.empty()
+             && ( !is_pq_finality() || has_pq_key( finalizer->active_key_binary ) );
+   }
+
+   /*
+    * Action to require post-quantum block signing keys for good
+    *
+    * @pre Require the authority of the contract itself
+    * @pre As many top producers as the last producer schedule holds have post-quantum block signing keys only
+    * @post requires_pq_block_keys returns true
+    */
+   void system_contract::switchpqblk() {
+      require_auth( get_self() );
+      check( _block_pq_switch.begin() == _block_pq_switch.end(), "switchpqblk can be run only once" );
+
+      // count them as update_elected_producers will choose them from now on
+      uint32_t count = 0;
+      auto idx = _producers.get_index<"prototalvote"_n>();
+      for( auto it = idx.cbegin(); it != idx.cend() && count < _gstate.last_producer_schedule_size && 0 < it->total_votes && it->active(); ++it ) {
+         if( has_only_pq_keys( it->get_producer_authority() ) && has_elected_keys( *it ) ) ++count;
+      }
+      check( count > 0 && count == _gstate.last_producer_schedule_size,
+             "not enough top producers have post-quantum block signing keys only, has " + std::to_string(count)
+             + ", require " + std::to_string(_gstate.last_producer_schedule_size) );
+
+      _block_pq_switch.emplace( get_self(), []( auto& s ) { s.switched_at = current_time_point(); } );
    }
 
    double stake2vote( int64_t staked ) {
